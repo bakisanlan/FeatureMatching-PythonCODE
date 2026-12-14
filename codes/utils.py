@@ -3,13 +3,83 @@ from scipy.spatial.transform import Rotation as R
 import cv2
 import pandas as pd
 from typing import Tuple
+import math
+import logging
+import sys
+from pathlib import Path
+from datetime import datetime
+import sys
+import logging
+from datetime import datetime
+from pathlib import Path
 
+def setup_logging_with_redirect(log_dir_name="logs_out", log_file_prefix="log", level=logging.INFO):
+    """
+    Set up logging to both file and console, and redirect stdout/stderr to logger.
+    
+    Parameters
+    ----------
+    log_dir_name : str
+        Name of the directory to store log files (relative to caller's location).
+    log_file_prefix : str
+        Prefix for the log file name.
+    level : int
+        Logging level (e.g., logging.INFO, logging.DEBUG).
+    
+    Returns
+    -------
+    log_file : Path
+        Path to the created log file.
+    """
+    # Create log directory
+    log_out_dir = Path(log_dir_name)
+    log_out_dir.mkdir(exist_ok=True)
+    
+    # Create log file with timestamp
+    LOG_FORMAT = "%(asctime)s [%(threadName)s] %(levelname)-8s %(name)s: %(message)s"
+    log_out_file = log_out_dir / f"{log_file_prefix}_{datetime.now():%Y%m%d_%H%M%S}.log"
+    
+    # Configure logging
+    logging.basicConfig(
+        level=level,
+        format=LOG_FORMAT,
+        handlers=[
+            logging.FileHandler(log_out_file),
+            logging.StreamHandler(sys.stdout)
+        ],
+    )
+    
+    # Stream to logger class for redirecting stdout/stderr
+    class StreamToLogger:
+        def __init__(self, logger, level):
+            self.logger = logger
+            self.level = level
+        
+        def write(self, buf):
+            for line in buf.rstrip().splitlines():
+                self.logger.log(self.level, line.rstrip())
+        
+        def flush(self):
+            pass
+    
+    # Replace stdout and stderr
+    sys.stdout = StreamToLogger(logging.getLogger("STDOUT"), logging.INFO)
+    sys.stderr = StreamToLogger(logging.getLogger("STDERR"), logging.ERROR)
+    
+    return log_out_file
 
 def wrap2_180(angle_deg: float) -> float:
     """
     Wrap an angle in degrees to the range [-180, 180).
     """
     return ((angle_deg + 180.0) % 360.0) - 180.0
+
+def wrap2_pi(angle_rad: float) -> float:
+    """
+    Wrap an angle in radians to the range [-pi, pi).
+    """
+    pi = np.pi
+    return (angle_rad + pi) % (2*pi) - pi
 
 
 def lla2ned(lat_deg: float, lon_deg: float, alt_m: float,
@@ -40,56 +110,165 @@ def lla2ned(lat_deg: float, lon_deg: float, alt_m: float,
     dDown  = -dAlt
     return (dNorth, dEast, dDown)
 
+def lla2enu(lat_deg: float, lon_deg: float, alt_m: float,
+            lat_ref_deg: float, lon_ref_deg: float, alt_ref_m: float) -> Tuple[float, float, float]:
+    
+    ned = lla2ned(lat_deg, lon_deg, alt_m, lat_ref_deg, lon_ref_deg, alt_ref_m)
+
+    return ned[1], ned[0], -ned[2]  # Convert NED to ENU by negating the vertical component
+    
+
 def quat2rotm(q):
     """
-    Convert quaternion [w, x, y, z] to a 3x3 rotation matrix using SciPy.
-    """
-    # MATLAB convention is [w, x, y, z]; SciPy is [x, y, z, w]
-    q_scipy = np.array([q[1], q[2], q[3], q[0]])
-    return R.from_quat(q_scipy).as_matrix()
+    Convert quaternion(s) in MATLAB convention [w, x, y, z]
+    to rotation matrix/matrices using SciPy.
 
-def quat2eul(q,order = 'ZYX'):
+    Parameters
+    ----------
+    q : array_like, shape (4,) or (N, 4)
+        Input quaternion(s) in [w, x, y, z] order.
+
+    Returns
+    -------
+    rotm : ndarray, shape (3,3) or (N,3,3)
+        Rotation matrix (for a single quaternion) or stack of
+        rotation matrices (for N quaternions). 
+        Rotation is body to inertia frame.
     """
-    Converts a quaternion to Euler angles (yaw, pitch, roll).\
-    Parameters:
-    quaternion (np.ndarray): A numpy array of shape (4,) representing the quaternion [w, x, y, z].
-    Returns:
-    np.ndarray: A numpy array of shape (3,) representing the Euler angles [psi, theta, phi] (yaw, pitch, roll) in radians.
+    q = np.asarray(q)
+    # Check dimensions
+    if q.ndim == 1:
+        # reorder to [x, y, z, w]
+        q_scipy = q[[1, 2, 3, 0]]
+    elif q.ndim == 2:
+        # reorder each row
+        q_scipy = q[:, [1, 2, 3, 0]]
+    else:
+        raise ValueError(f"Input must be 1D or 2D array, got array with ndim={q.ndim}")
+
+    # build rotation(s) and return matrix or stack of matrices
+    rot_obj = R.from_quat(q_scipy)
+    return rot_obj.as_matrix()
+
+def quat2eul(q, order: str = "ZYX") -> np.ndarray:
     """
+    Quaternion(s) ➜ Euler angles.
+
+    Parameters
+    ----------
+    q : array-like, shape (4,) or (N, 4)
+        Quaternion(s) in [w, x, y, z] format.
+    order : str, default "ZYX"
+        Axis order for the Euler angles.
+
+    Returns
+    -------
+    np.ndarray, shape (3,) or (N, 3)
+        Euler angles (yaw, pitch, roll) in radians, same dimensionality as `q`.
+    """
+    q = np.asarray(q)
+
+    # Re-order to [x, y, z, w] for SciPy
+    if q.ndim == 1:
+        q_scipy = q[[1, 2, 3, 0]]
+    elif q.ndim == 2:
+        q_scipy = q[:, [1, 2, 3, 0]]
+    else:
+        raise ValueError("`q` must be 1-D or 2-D (N, 4) array.")
+
+    euler = R.from_quat(q_scipy).as_euler(order, degrees=False)
+    return euler   # shape matches the input dimensionality
+
+def bodyRates2eulerRates(body_rates, euler_angles):
+    """
+    Convert body angular rates (p, q, r) to Euler angle rates (phi_dot, theta_dot, psi_dot).
     
-    scipyR = R.from_quat(q, scalar_first = True)
-    euler_angles = scipyR.as_euler(order, degrees=False)
-
-    return euler_angles
-
-def eul2quat(euler_angles, order = 'ZYX'):
-    """
-    Converts Euler angles (yaw, pitch, roll) in ZYX order to a quaternion [w, x, y, z].
-
-    Parameters:
-    euler_angles (np.ndarray): A numpy array of shape (3,) representing the Euler angles 
-                               [psi, theta, phi] (yaw, pitch, roll) in radians.
-
-    Returns:
-    np.ndarray: A numpy array of shape (4,) representing the quaternion [w, x, y, z].
-    """
-    # Create rotation from Euler angles
-    scipyR = R.from_euler(order, euler_angles, degrees=False)
+    Uses the transformation matrix that relates body rates to Euler rates:
+    [phi_dot]   [1  sin(phi)*tan(theta)  cos(phi)*tan(theta)] [p]
+    [theta_dot] = [0  cos(phi)            -sin(phi)          ] [q]
+    [psi_dot]   [0  sin(phi)/cos(theta)  cos(phi)/cos(theta)] [r]
     
-    # Get quaternion in the format [w, x, y, z]
-    quat = scipyR.as_quat(scalar_first = True)
+    Parameters
+    ----------
+    body_rates : array-like, shape (3,)
+        Body angular rates [p, q, r] in rad/s (roll rate, pitch rate, yaw rate in body frame).
+    euler_angles : array-like, shape (3,)
+        Current Euler angles [yaw, pitch, roll] or [phi, theta, psi] in radians.
+        Order depends on convention but typically [yaw, pitch, roll].
     
-    return quat
+    Returns
+    -------
+    euler_rates : np.ndarray, shape (3,)
+        Euler angle rates [phi_dot, theta_dot, psi_dot] in rad/s.
+    
+    Notes
+    -----
+    This transformation is singular when theta (pitch) approaches ±90 degrees.
+    """
+    body_rates = np.asarray(body_rates)
+    euler_angles = np.asarray(euler_angles)
+    
+    # Extract Euler angles (assuming order is [yaw, pitch, roll])
+    # Adjust the indices for a different convention
+    psi, theta, phi = euler_angles  # yaw, pitch, roll
+
+    # Extract body rates
+    p, q, r = body_rates
+    
+    # Transformation matrix from body rates to Euler rates
+    T = np.array([
+        [1, np.sin(phi) * np.tan(theta), np.cos(phi) * np.tan(theta)],
+        [0, np.cos(phi), -np.sin(phi)],
+        [0, np.sin(phi) / np.cos(theta), np.cos(phi) / np.cos(theta)]
+    ])
+    
+    # Compute Euler rates
+    euler_rates = T @ body_rates
+    
+    return euler_rates
+
+
+def eul2quat(euler_angles, order: str = "ZYX") -> np.ndarray:
+    """
+    Euler angles ➜ quaternion(s).
+
+    Parameters
+    ----------
+    euler_angles : array-like, shape (3,) or (N, 3)
+        Angles (yaw, pitch, roll) in radians.
+    order : str, default "ZYX"
+        Axis order corresponding to the angles.
+
+    Returns
+    -------
+    np.ndarray, shape (4,) or (N, 4)
+        Quaternion(s) in [w, x, y, z] format, same dimensionality as `euler_angles`.
+    """
+    euler_angles = np.asarray(euler_angles)
+    quat_scipy = R.from_euler(order, euler_angles, degrees=False).as_quat()  # [x, y, z, w]
+
+    if quat_scipy.ndim == 1:
+        quat = quat_scipy[[3, 0, 1, 2]]
+    elif quat_scipy.ndim == 2:
+        quat = quat_scipy[:, [3, 0, 1, 2]]
+    else:
+        raise ValueError("`euler_angles` must be 1-D or 2-D (N, 3) array.")
+
+    return quat   # shape matches the input dimensionality
 
 def rotm2quat(rotm):
     """
     Convert a 3x3 rotation matrix to a quaternion [w, x, y, z] using SciPy.
+    Rotation is body to inertia frame.
     """
     # Create a Rotation object from the rotation matrix
     r = R.from_matrix(rotm)
     
     # Convert to quaternion (SciPy outputs [w, x, y, z])
-    quat = r.as_quat(scalar_first = True)
+    quat_scipy = r.as_quat()
+
+    quat = quat_scipy[[3, 0, 1, 2]]
+
     
     # Reorder quaternion to [w, x, y, z] to match MATLAB convention
     return quat
@@ -189,7 +368,7 @@ def rotate_image(image, angle_rad):
     (h, w) = image.shape[:2]
     center = (w // 2, h // 2)
     # Get rotation matrix for the desired angle
-    R = cv2.getRotationMatrix2D(center, np.degrees(-angle_rad), 1.0)  # getRotationMatrix2D accept (+) angle in counter clock wise, we use NED which is yaw positive in clock wise    
+    R = cv2.getRotationMatrix2D(center, np.degrees(-angle_rad), 1.0)  # getRotationMatrix2D accept (+) angle in counter clock wise, NED yaw is positive clockwise    
     # # Warp (rotate) keeping the original image size
     rotated = cv2.warpAffine(image, R, (w, h))
     
@@ -211,6 +390,39 @@ def rotate_image(image, angle_rad):
     
     return rotated
 
+def square_crop_from_center(image, flagCropIndex=False):
+    """
+    Crop a square region from the center of the image.
+    
+    Parameters:
+    - image: Input image (numpy array).
+    
+    Returns:
+    - Cropped square image (numpy array).
+    """
+    h, w               = image.shape[:2]
+    center_x, center_y = w // 2, h // 2
+    crop_height        = min(h, w)
+    half_crop          = crop_height // 2
+
+    start_x = max(center_x - half_crop, 0)
+    end_x   = min(center_x + half_crop, w)
+    start_y = max(center_y - half_crop, 0)
+    end_y   = min(center_y + half_crop, h)
+    
+    if flagCropIndex:
+        return start_x, end_x, start_y, end_y
+
+    else:
+        return image[start_y:end_y, start_x:end_x]
+    
+    
+def resize_image(frame, snapDim = (256, 256)):
+    
+    return cv2.resize(frame, snapDim, interpolation=cv2.INTER_AREA)  
+
+  
+
 def drawKeypoints(frame, keypoints, color=(0, 255, 0), radius=3, thickness=2):
     """
     Draw keypoints (circles) on an image.
@@ -226,8 +438,13 @@ def drawKeypoints(frame, keypoints, color=(0, 255, 0), radius=3, thickness=2):
     # Ensure keypoints array is of type int or round the coordinates properly
     # before passing them to cv2.circle.
     
-    frame = np.ascontiguousarray(frame)
+    frame     = np.ascontiguousarray(frame)
+    # w,h       = frame.shape[:2]
+    # radius    = 3*(w//100) # ensure radius is reasonable
+    # thickness = 2*(w//100)
     
+    radius = 2
+    thickness = -1
     
     if frame.ndim == 2:
         
@@ -241,6 +458,54 @@ def drawKeypoints(frame, keypoints, color=(0, 255, 0), radius=3, thickness=2):
         # cv2.circle(frame, (int(x), int(y)), radius, color, thickness)
         # cv2.imshow('deneme',frame)
     return frame
+
+
+def extract_rotated_patch_optimized(
+    image: np.ndarray,
+    center: Tuple[float, float],
+    patch_size: Tuple[int, int],
+    yaw_angle: float
+) -> np.ndarray:
+    """
+    Optimized version: Extract rotated patch with single transformation.
+    
+    Parameters:
+    -----------
+    image : np.ndarray
+        Input satellite image (H, W, C) or (H, W)
+    center : Tuple[float, float]
+        Center coordinates (x, y) in the original image
+    patch_size : int
+        Size of the square patch to extract
+    yaw_angle : float
+        Rotation angle in degrees (clockwise positive)
+        
+    Returns:
+    --------
+    np.ndarray
+        Rotated square patch of size (patch_size, patch_size, C)
+    """
+    cx, cy = float(center[0]), float(center[1])
+    w, h = patch_size
+    
+    # Get rotation matrix around the center point
+    M = cv2.getRotationMatrix2D((cx, cy), -yaw_angle, 1.0)
+    
+    # Adjust translation to center the patch
+    M[0, 2] += w / 2 - cx
+    M[1, 2] += h / 2 - cy
+    
+    # Extract rotated patch in one step
+    patch = cv2.warpAffine(
+        image,
+        M,
+        (w, h),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0
+    )
+    
+    return patch
 
 def getLogData(csvDataPath, start_row = 0, end_row = None):
     # Load CSV file
@@ -262,6 +527,17 @@ def getLogData(csvDataPath, start_row = 0, end_row = None):
     # Convert to numpy arrays and normalize timestamps
     timestamps = np.array(df['timestamp(ms)'])
     timestamps = timestamps - timestamps[0]  # Normalize timestamps to start at 0
+
+    # --- Convert the raw GPS integers into floats with the decimal point after 2 digits ---
+    def insert_decimal(x):
+        s = str(int(x))
+        # if the value has fewer than 3 digits, convert it to float
+        if len(s) <= 2:
+            return float(s)
+        return float(s[:2] + '.' + s[2:])
+
+    df['GPS[0].Lat'] = df['GPS[0].Lat'].apply(insert_decimal)
+    df['GPS[0].Lng'] = df['GPS[0].Lng'].apply(insert_decimal)
 
     # GPS Data
     gps_data = {
@@ -311,7 +587,7 @@ def getLogData(csvDataPath, start_row = 0, end_row = None):
     }
 
     # Print parsed data keys to check structure
-    print(data_dict.keys())
+    print(f'Log files processed as : {data_dict.keys()}')
     return data_dict
 
 
@@ -378,8 +654,6 @@ def ned2px(ned,leftupperNED, mp, pxRned):
         result = result.squeeze()
         
     return np.atleast_2d(result)
-
-import cv2
 
 def resize_video(input_video_path, output_video_path, width, height):
     """
@@ -472,23 +746,23 @@ def compute_colorized_histogram(image, bins=(8, 8, 8), exclude_black=True):
     
     return hist
 
-def color_similarity(hist1, hist2):
-    """
-    Compute a similarity metric between two images based solely on their color distribution,
-    while excluding full black pixels. This metric is rotation invariant since it relies on
-    the global color histogram.
+# def color_similarity(hist1, hist2):
+#     """
+#     Compute a similarity metric between two images based solely on their color distribution,
+#     while excluding full black pixels. This metric is rotation invariant since it relies on
+#     the global color histogram.
     
-    Args:
-        image1, image2 (numpy.ndarray): Input images in BGR format.
-        bins (tuple): Number of bins for each HSV channel.
-        exclude_black (bool): Whether to exclude full black pixels from the histogram.
+#     Args:
+#         image1, image2 (numpy.ndarray): Input images in BGR format.
+#         bins (tuple): Number of bins for each HSV channel.
+#         exclude_black (bool): Whether to exclude full black pixels from the histogram.
     
-    Returns:
-        float: Similarity score between 0 and 1.
-    """
+#     Returns:
+#         float: Similarity score between 0 and 1.
+#     """
 
-    # 0 is Corrolation based calculation
-    return cv2.compareHist(hist1, hist2, 0)
+#     # 0 is Corrolation based calculation
+#     return cv2.compareHist(hist1, hist2, 0)
 
 
 def draw_custom_matches(imgA, kpA,
@@ -568,3 +842,148 @@ def draw_custom_matches(imgA, kpA,
         cv2.line(output, (int(xA), int(yA)), (int(xB_offset), int(yB)), line_color, thickness=line_thickness)
 
     return output
+
+
+def calculate_heading_mag(mag, quat_mavros, declination=np.deg2rad(6.03)):
+    """
+    Calculate heading (true north referenced) from raw magnetometer readings and attitude.
+
+    Args:
+        mag: tuple or list (Mx, My, Mz) raw magnetometer readings.
+        quat: tuple or list (qx, qy, qz, qw) quaternion representing the device's orientation in mavros format.
+        declination: magnetic declination δ in radians (default 0).
+
+    Returns:
+        heading: heading angle in radians, from true north, normalized to [-π, π].
+    """
+    Mx, My, Mz = mag
+
+    qx, qy, qz, qw = quat_mavros
+
+    euler = quat2eul([qw, qx, qy, qz], order='ZYX')   # Quaternion(s) should be in [w, x, y, z] format as input to that quat2eul function
+
+    _, pitch, roll = euler  # Extract yaw, pitch, roll angles in radians
+
+    # Tilt compensation
+    # 1) Pitch rotation about the body-y axis(inertia to body frame):
+    R_pitch = np.array([
+        [ np.cos(pitch), 0,  -np.sin(pitch)],
+        [             0, 1,              0],
+        [ np.sin(pitch), 0,   np.cos(pitch)]
+    ])
+
+    # 2)  Roll rotation about the body-x axis (inertia to body frame):
+    R_roll = np.array([
+        [1,              0,               0],
+        [0,  np.cos(roll),  np.sin(roll)],
+        [0, -np.sin(roll),  np.cos(roll)]
+    ])
+
+    # 3) Yaw rotation about the body-z axis (inertia to body frame):
+    # R_yaw = np.array([
+    #     [ np.cos(0) , np.sin(0), 0],
+    #     [-np.sin(0) , np.cos(0), 0],
+    #     [0,              0, 1]
+    # ])  # yaw is not used here, but included for completeness
+
+    # 3) Combined: first pitch, then inverse roll
+    R = R_roll @ R_pitch #Note: Inertia to body frame)
+    R_level = R.T  # Inverse rotation (body to inertia frame level(no tilt))
+
+    # 4) Apply to mag vector
+    Xh, Yh, _ = R_level @ np.array([Mx, My, Mz])
+
+    # 2. Magnetic heading
+    heading_mag = math.atan2(Yh, Xh)
+
+    # 3. True heading
+    heading_true = heading_mag + declination
+
+    # 4. Normalize to [-π, π]
+    heading_true = wrap2_pi(heading_true)
+
+    return heading_true
+
+
+class StreamToLogger:
+    """Redirects print/stdout/stderr to logging."""
+    def __init__(self, logger, level):
+        self.logger = logger
+        self.level = level
+
+    def write(self, buf):
+        for line in buf.rstrip().splitlines():
+            self.logger.log(self.level, line.rstrip())
+
+    def flush(self):
+        pass
+
+
+def setup_logging(
+        name="VIO",
+        level=logging.INFO,
+        log_dir_name="logs_out",
+        to_stdout=True,
+):
+    """
+    Single-call logger setup that also configures ROS 2 logging.
+    Example:
+        setup_logging("NAV", logging.DEBUG)
+    """
+    # Ensure log dir exists
+    log_dir = Path(__file__).with_name(log_dir_name)
+    log_dir.mkdir(exist_ok=True)
+
+    # Log file name
+    logfile = log_dir / f"{name}_{datetime.now():%Y%m%d_%H%M%S}.log"
+
+    LOG_FORMAT = "%(asctime)s [%(threadName)s] %(levelname)-8s %(name)s: %(message)s"
+
+    handlers = [logging.FileHandler(logfile)]
+    if to_stdout:
+        handlers.append(logging.StreamHandler(sys.stdout))
+
+    logging.basicConfig(
+        level=level,
+        format=LOG_FORMAT,
+        handlers=handlers,
+    )
+
+    # Redirect stdout/stderr through logging
+    sys.stdout = StreamToLogger(logging.getLogger("STDOUT"), logging.INFO)
+    sys.stderr = StreamToLogger(logging.getLogger("STDERR"), logging.ERROR)
+
+    # Configure ROS 2 logging to write to the same file
+    import os
+    os.environ['RCUTILS_LOGGING_USE_STDOUT'] = '0'  # Disable console output for ROS loggers
+    os.environ['RCUTILS_CONSOLE_OUTPUT_FORMAT'] = '[{severity}] [{name}]: {message}'
+    os.environ['RCUTILS_LOG_FILE_PATH'] = str(logfile)
+
+    logging.getLogger().info(f"Logging initialized. Output -> {logfile}")
+    logging.getLogger().info(f"ROS 2 logs will be written to: {logfile}")
+
+
+def rotate_waypoints(wp_list, yaw_deg):
+    """
+    Rotates all waypoints around origin (0,0,0) by yaw_deg degrees.
+    
+    Args:
+        wp_list (list of [x,y,z]): Input waypoint list.
+        yaw_deg (float): Rotation angle in degrees.
+        
+    Returns:
+        list of [x_rot, y_rot, z]: Rotated waypoint list.
+    """
+
+    yaw = math.radians(yaw_deg)  # convert to radians
+    cos_y = math.cos(yaw)
+    sin_y = math.sin(yaw)
+
+    rotated = []
+    for (x, y, z) in wp_list:
+        # Standard 2D rotation about Z axis
+        x_r = x * cos_y - y * sin_y
+        y_r = x * sin_y + y * cos_y
+        rotated.append([x_r, y_r, z])
+
+    return rotated

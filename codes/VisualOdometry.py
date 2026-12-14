@@ -9,7 +9,7 @@ class VisualOdometry:
         self.K = K
         self.scale = scale
         self.prev_frame    = None  #Previous frame
-        self.prev_KpDes    = None  #Prevous frame's keypoints 
+        self.prev_KpDes    = None  #Previous frame's keypoints 
         self.firstFlag = 1
         self.t = t 
         self.R = R

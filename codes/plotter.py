@@ -59,7 +59,7 @@ def combineFrame(sat_image, gt, ins, particles, min_w=256):
     else:
         # Ensure 'particles' is a numpy array.
         particles_arr = np.array(particles)
-        # For bounding box purposes, we only need x and y columns:
+        # For the bounding box, only the x and y columns are needed:
         px = particles_arr[:, 0]
         py = particles_arr[:, 1]
 
@@ -107,12 +107,13 @@ def combineFrame(sat_image, gt, ins, particles, min_w=256):
 
     # 10. If particles exist, shift coords and draw them.
     if particles_arr is not None:
-        # We check how many columns the array has.
-        # If >= 3, we treat the third column as weights; else just (x,y).
+        # Number of columns of the array:
+        # with 3 or more, the third column is the weight; else only (x, y).
         num_cols = particles_arr.shape[1]
 
         if num_cols >= 3:
             # Particles have weights
+
             px = particles_arr[:, 0]
             py = particles_arr[:, 1]
             w  = particles_arr[:, 2]
@@ -122,19 +123,22 @@ def combineFrame(sat_image, gt, ins, particles, min_w=256):
             w_max = w.max()
             w_range = max(w_max - w_min, 1e-9)  # avoid div by zero
 
-            # define color extremes for the blue channel:
-            #   high weight => darker (smaller B value)
-            #   low weight => lighter (larger B value)
-            B_light = 255  # light-blue
-            B_dark  = 50   # dark-blue
+            # Define endpoints in BGR (OpenCV uses BGR!)
+            sky_blue_bgr = np.array([189, 115,   2], dtype=float)  # deep sky-blue
+            white_bgr    = np.array([255, 255, 255], dtype=float)  # white
 
             for (px_i, py_i, w_i) in particles_arr:
-                # map weight to [B_dark..B_light]
+                # normalize weight to [0..1]
                 w_norm = (w_i - w_min) / w_range
-                B_val = int(B_light - (B_light - B_dark) * w_norm)
+
+                # interpolate: low weight → white, high weight → sky_blue
+                color_bgr = (w_norm * sky_blue_bgr + (1 - w_norm) * white_bgr).astype(np.uint8)
+                color = (int(color_bgr[2]), int(color_bgr[1]), int(color_bgr[0]))
 
                 p_c = (int(px_i - left), int(py_i - top))
-                cv2.circle(cropped_img, p_c, 5, (B_val, 0, 0), -1)
+                cv2.circle(cropped_img, p_c, 5, color, -1)
+
+
 
         else:
             # No weights => Nx2 array, draw in gray
@@ -147,8 +151,6 @@ def combineFrame(sat_image, gt, ins, particles, min_w=256):
 
     return cropped_img
 
-    
-    
 
 
 def plot_positions(
@@ -221,7 +223,7 @@ def plot_positions(
         ins_positions_2d    = to_2d(ins_positions)
         estimated_position_2d = to_2d(estimated_position)
         # For particles, each entry in the list is an array of shape (N,2 or 3)
-        # We convert each to shape (N,2) if 2D
+        # Convert each to shape (N,2) for 2-D
         if particles_positions is not None:
             particles_2d = []
             for arr in particles_positions:
@@ -240,7 +242,7 @@ def plot_positions(
         # -----------------------
         # Plot each data set if available
         # -----------------------
-        # We'll store X/Y for axis scaling
+        # X/Y values for the axis limits
         combined_x = []
         combined_y = []
 
@@ -293,7 +295,7 @@ def plot_positions(
                 ax.text(0.05, text_y, f"RMSE (Estimated vs GT): {rmse_est:.4f}", 
                         transform=ax.transAxes, fontsize=10, color="green")
                 text_y -= 0.05
-        # If ground_truth_2d is None, we skip RMSE altogether
+        # If ground_truth_2d is None, there is no RMSE
 
         # -----------------------
         #  Final axis formatting
@@ -412,14 +414,14 @@ def plot_positions(
 
         
 class PlotCamera:
-    def __init__(self, snapFrame=True):
+    def __init__(self, useFramePlotter=True):
         """
         Initializes the PlotCamera.
 
         Parameters:
-            snapFrame (int or bool): If truthy, interactive plot updating is enabled.
+            useFramePlotter (int or bool): If truthy, interactive plot updating is enabled.
         """
-        self.snapFrame = snapFrame
+        self.useFramePlotter = useFramePlotter
         self.fig = None            # Will hold the matplotlib figure
         self.axes = None           # Will hold the subplot axes as a list
         self.imgs = None           # Will hold the image handles (returned by imshow)
@@ -441,8 +443,8 @@ class PlotCamera:
             *frames: A variable number of frames in the above formats.
                      The order is preserved.
         """
-        # Do nothing if snapFrame is disabled or if no frames are provided.
-        if not self.snapFrame or len(frames) == 0:
+        # Do nothing if useFramePlotter is disabled or if no frames are provided.
+        if not self.useFramePlotter or len(frames) == 0:
             return
 
         # A helper function to parse frame into (data, title, bottom_text).
@@ -456,11 +458,11 @@ class PlotCamera:
                 elif len(f) == 3:
                     data, title, bottom_text = f
             else:
-                # Not a tuple, assume it's just the data array
+                # Not a tuple: it is the data array
                 data = f
             return data, title, bottom_text
 
-        # Check if we need to create/re-create the figure/axes.
+        # Check if the figure/axes must be created again.
         need_new_figure = (
             self.fig is None or 
             self.axes is None or 
@@ -484,7 +486,7 @@ class PlotCamera:
             for i, frame in enumerate(frames):
                 data, title, bottom_text = parse_frame(frame)
 
-                # If the frame data is None, use a dummy image.
+                # If the frame data is None, use the placeholder image.
                 if data is None:
                     data = cv2.imread('data/not_available.jpg', cv2.IMREAD_GRAYSCALE)
 
@@ -527,7 +529,7 @@ class PlotCamera:
                 # Update the bottom text if provided
                 if bottom_text is not None:
                     if self.bottom_texts[i] is not None:
-                        # Just update existing text
+                        # Update the existing text
                         self.bottom_texts[i].set_text(bottom_text)
                     else:
                         # Create a new text object
@@ -565,7 +567,7 @@ class DynamicErrorPlot:
         # repeatedly call update(...) with data for each source:
         dp.update(ground_truth=gt_data, ins=ins_data, mpf=mpf_data)
 
-        # You can pass None for any source if it is not available in a given call.
+        # None is allowed for a source that is not available in a call.
     """
 
     def __init__(self):
@@ -574,7 +576,7 @@ class DynamicErrorPlot:
         self.fig.suptitle("Dynamic Plot: Position, Velocity, Euler Angles, and Biases")
 
         # Data fields to store for each source
-        # We are adding the accelerometer bias (bias_ax, bias_ay, bias_az)
+        # The accelerometer bias (bias_ax, bias_ay, bias_az) is included
         # and gyroscope bias (bias_gx, bias_gy, bias_gz).
         self.data = {
             'gt': {
@@ -601,7 +603,7 @@ class DynamicErrorPlot:
         }
 
         # Lines dictionary for 5 rows × 3 columns
-        # We'll define the subplots in the same order:
+        # Subplots in the same order:
         # 1) pos_n, pos_e, pos_d
         # 2) vel_n, vel_e, vel_d
         # 3) roll, pitch, yaw
@@ -640,7 +642,7 @@ class DynamicErrorPlot:
         self.label_map = {'gt': 'Ground Truth', 'ins': 'INS', 'mpf': 'MPF'}
 
         # Initialize the line objects and format each subplot
-        # We'll label them based on row
+        # Labels for each row
         for r in range(5):
             for c in range(3):
                 q_key = self.quantity_order[r][c]
@@ -693,11 +695,11 @@ class DynamicErrorPlot:
         pos = data_array[0:3]        # [pos_N, pos_E, pos_D]
         vel = data_array[3:6]        # [vel_N, vel_E, vel_D]
         quat = data_array[6:10]      # [qx, qy, qz, qw]
-        acc_bias = data_array[10:13] # [bias_ax, bias_ay, bias_az]
-        gyro_bias = data_array[13:16]# [bias_gx, bias_gy, bias_gz]
+        acc_bias  = data_array[10:13] # [bias_ax, bias_ay, bias_az]
+        gyro_bias = np.rad2deg(data_array[13:16])# [bias_gx, bias_gy, bias_gz]
 
         # Convert quaternion to Euler angles => returns [yaw, pitch, roll] in RADIANS
-        yaw, pitch, roll = quat2eul(quat)  # dummy example
+        yaw, pitch, roll = quat2eul(quat)
         # Convert from rad to deg
         yaw_deg   = yaw   * (180.0 / np.pi)
         pitch_deg = pitch * (180.0 / np.pi)
@@ -792,7 +794,7 @@ class TwoDynamicPlotter:
     2) Whenever new data arrives for VO and GT (as 1D arrays), call:
         dp.update_plots(vo_data, gt_data)
 
-    3) To keep the plot open at the end of your program, call:
+    3) To keep the plot open at the end of the program, call:
         dp.show()
     """
     def __init__(self):
@@ -812,7 +814,7 @@ class TwoDynamicPlotter:
             ax.grid(True)
 
         # Initialize storage as Python lists
-        # We'll store the sequential components of VO & GT over time
+        # Sequential components of VO & GT over time
         self.vo_n_list = []
         self.vo_e_list = []
         self.vo_d_list = []
@@ -866,7 +868,7 @@ class TwoDynamicPlotter:
         self.gt_e_list.append(gt_e)
         self.gt_d_list.append(gt_d)
 
-        # Our "time steps" are just the index of each new data point
+        # The time steps are the index of each new data point
         x_vals = np.arange(len(self.vo_n_list))
 
         # Update line objects for North
