@@ -1,2 +1,10 @@
 /20250505
 /data
+*.jpg
+*.png
+*.pyc
+*.zip
+*.csv
+*.pkl
+*.npy
+*.BIN
